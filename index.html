@@ -34,10 +34,23 @@ try{token=sessionStorage.getItem('crewlab.session')||localStorage.getItem('crewl
 function setSession(t,r=''){token=t;try{if(t&&r==='admin')sessionStorage.setItem('crewlab.session',t);else sessionStorage.removeItem('crewlab.session')}catch(e){}try{if(t&&r==='code')localStorage.setItem('crewlab.staff.session',t);else localStorage.removeItem('crewlab.staff.session')}catch(e){if(t&&r==='code')try{sessionStorage.setItem('crewlab.session',t)}catch(e2){}}}
 function message(id,text){const el=by(id);el.textContent=text||'';el.hidden=!text}
 function clearLogin(){setSession('');role='';by('crew-profile').hidden=true;by('profile-name').textContent='';by('profile-department').textContent='';by('app').hidden=true;by('login-screen').hidden=false;by('new-code-panel').hidden=true;by('new-code').textContent='';by('password').value='';by('code').value='';by('assigned-code').value='';by('assigned-name').value='';by('assigned-department').value='';by('code-list').replaceChildren()}
+// A login request does not need a bearer header. A simple CORS POST avoids
+// the separate OPTIONS request that some networks and Safari sessions delay.
+async function requestJSON(action,fields={},currentToken=token,timeout=15000){
+ const controller=new AbortController();
+ const headers={'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'};
+ if(action!=='login'&&currentToken)headers['X-CrewLab-Token']=currentToken;
+ let timedOut=false,timer;
+ try{
+  const request=(async()=>{const res=await fetch(API+action,{method:'POST',credentials:'omit',cache:'no-store',redirect:'error',headers,body:new URLSearchParams(fields),signal:controller.signal});let data;try{data=await res.json()}catch(e){if(timedOut)throw e;throw Error('Сервер вернул неполный ответ. Попробуйте позже.')}return {res,data}})();
+  const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;controller.abort();reject(Error('Сервер не ответил за 15 секунд. Проверьте интернет или переключитесь между Wi-Fi и мобильной сетью.'))},timeout)});
+  return await Promise.race([request,deadline]);
+ }catch(e){if(timedOut)throw Error('Сервер не ответил вовремя. Проверьте интернет или переключитесь между Wi-Fi и мобильной сетью.');if(e instanceof TypeError)throw Error('Не удалось подключиться к серверу. Проверьте интернет или попробуйте другую сеть.');throw e}
+ finally{clearTimeout(timer)}
+}
 async function api(action,fields={}){
- const res=await fetch(API+action,{method:'POST',credentials:'omit',cache:'no-store',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','X-CrewLab-Token':token},body:new URLSearchParams(fields)});
- let data;try{data=await res.json()}catch(e){throw Error('Сервис временно недоступен. Попробуйте позже.')}
- if(!res.ok){if(res.status===401&&action!=='login'){clearLogin();message('login-error',data.error||'Войдите снова')}throw Error(data.error||'Не удалось выполнить запрос')}
+ const currentToken=token,{res,data}=await requestJSON(action,fields,currentToken);
+ if(!res.ok){if(res.status===401&&action!=='login'&&currentToken===token){clearLogin();message('login-error',data.error||'Войдите снова')}throw Error(data.error||'Не удалось выполнить запрос')}
  return data;
 }
 function chooseRole(admin){by('staff-form').hidden=admin;by('admin-form').hidden=!admin;by('staff-tab').classList.toggle('active',!admin);by('admin-tab').classList.toggle('active',admin);by('staff-tab').setAttribute('aria-pressed',String(!admin));by('admin-tab').setAttribute('aria-pressed',String(admin));message('login-error','')}
@@ -55,11 +68,11 @@ async function openReport(kind='otg'){
  if(!token){clearLogin();message('login-error','Войдите в CrewLab');return}
  const configs={otg:{hash:'#otg',button:'open-report',action:'report-data',title:'Отчёт ОТГ'},urgent:{hash:'#urgent',button:'open-urgent',action:'urgent-data',title:'Срочные сообщения'},pff:{hash:'#pff',button:'open-pff',action:'pff-data',title:'Форма обратной связи пассажира (PFF)'},act:{hash:'#act',button:'open-act',action:'act-data',title:'Акт и/или Реестр'}};const config=configs[kind]||configs.otg,hash=config.hash,btn=by(config.button),currentToken=token;reportLoading=true;btn.disabled=true;btn.textContent='Открываем отчёт…';message('app-error','');
  try{
-  const res=await fetch(API+config.action,{method:'POST',credentials:'omit',cache:'no-store',redirect:'error',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','X-CrewLab-Token':currentToken},body:new URLSearchParams()});
+  const {res,data:packet}=await requestJSON(config.action,{},currentToken,15000);
   if(currentToken!==token)return;
-  if(!res.ok){let error='Не удалось открыть отчёт. Попробуйте ещё раз.';try{error=(await res.json()).error||error}catch(e){}if(res.status===401){clearLogin();message('login-error',error);return}throw new Error(error)}
+  if(!res.ok){const error=packet.error||'Не удалось открыть отчёт. Попробуйте ещё раз.';if(res.status===401){clearLogin();message('login-error',error);return}throw new Error(error)}
   // Ordinary JSON, like the login endpoint, is not rewritten as an HTML page.
-  const packet=await res.json();if(currentToken!==token)return;
+  if(currentToken!==token)return;
   if(packet.version!==1||typeof packet.markup!=='string'||typeof packet.css!=='string'||typeof packet.js!=='string'||!packet.css||!packet.js)throw new Error('Сервер вернул неполные данные отчёта. Попробуйте ещё раз.');
   const template=document.createElement('template');template.innerHTML=packet.markup;
   if(!template.content.querySelector('form#report')||!template.content.querySelector('#save')||!template.content.querySelector('#print'))throw new Error('Не удалось подготовить поля отчёта.');
@@ -87,7 +100,7 @@ async function listCodes(){
  }catch(e){list.replaceChildren();message('app-error',e.message)}
 }
 by('create-code').onsubmit=async e=>{e.preventDefault();const btn=e.target.querySelector('button');btn.disabled=true;message('app-error','');by('new-code-panel').hidden=true;try{await api('create',{code:by('assigned-code').value,full_name:by('assigned-name').value,department:by('assigned-department').value});by('assigned-code').value='';by('assigned-name').value='';by('assigned-department').value='';by('new-code').textContent='Сотрудник добавлен. Вход доступен по назначенному коду.';by('new-code-panel').hidden=false;await listCodes()}catch(e){message('app-error',e.message)}finally{btn.disabled=false}};
-async function restore(){if(!token)return;try{const data=await api('me');onSignedIn(data)}catch(e){message('login-error',e.message==='Failed to fetch'?'Сервер недоступен. Обновите страницу, чтобы восстановить сохранённый вход.':e.message)}}
+async function restore(){if(!token||loading)return;const savedToken=token;try{const data=await api('me');if(token===savedToken&&!loading)onSignedIn(data)}catch(e){if(token===savedToken&&!loading)message('login-error',e.message)}}
 restore();window.addEventListener('pageshow',e=>{if(e.persisted&&token&&!reportOpen)restore()});
 })();
 </script></body></html>
